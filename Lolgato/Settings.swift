@@ -6,31 +6,70 @@ struct SettingsView: View {
     @ObservedObject var appState: AppState
     @ObservedObject var deviceManager: ElgatoDeviceManager
     @ObservedObject var cameraMonitor: CameraMonitor
+    @ObservedObject private var navigator = SettingsNavigator.shared
 
     var body: some View {
-        TabView {
+        TabView(selection: $navigator.tab) {
+            VStack(spacing: 0) {
+                ScrollView {
+                    LightControlsPanel(deviceManager: deviceManager, presetShortcuts: false)
+                        .padding()
+                }
+                Divider()
+                HStack {
+                    Spacer()
+                    SavePresetButton(deviceManager: deviceManager)
+                }
+                .padding(.top, 12)
+            }
+            .tabItem {
+                Label("Lights", systemImage: "light.panel")
+            }
+            .tag(SettingsTab.lights)
+
+            PresetSettingsView(deviceManager: deviceManager)
+                .tabItem {
+                    Label("Presets", systemImage: "square.stack")
+                }
+                .tag(SettingsTab.presets)
+
             AutomationSettingsView(appState: appState, cameraMonitor: cameraMonitor)
                 .tabItem {
                     Label("Automation", systemImage: "switch.2")
                 }
+                .tag(SettingsTab.automation)
 
             DeviceSettingsView(appState: appState, deviceManager: deviceManager)
                 .tabItem {
                     Label("Devices", systemImage: "lightbulb")
                 }
+                .tag(SettingsTab.devices)
 
             KeyboardShortcutsView()
                 .tabItem {
                     Label("Shortcuts", systemImage: "keyboard")
                 }
+                .tag(SettingsTab.shortcuts)
 
             GeneralSettingsView()
                 .tabItem {
                     Label("General", systemImage: "gear")
                 }
+                .tag(SettingsTab.general)
         }
         .padding(20)
         .frame(width: 600, height: 480)
+        .background { tabShortcuts }
+    }
+
+    /// ⌘1–⌘6 switch tabs, in toolbar order.
+    private var tabShortcuts: some View {
+        ForEach(Array(SettingsTab.allCases.enumerated()), id: \.element) { index, tab in
+            Button("") { navigator.tab = tab }
+                .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
+        }
+        .opacity(0)
+        .accessibilityHidden(true)
     }
 }
 
@@ -59,6 +98,25 @@ struct GeneralSettingsView: View {
                 }
             }
 
+            Divider()
+
+            settingRow(label: "Troubleshooting:") {
+                Button("Export Debug Logs…") {
+                    if let fileURL = writeLogsToTemp() {
+                        NSWorkspace.shared.selectFile(fileURL.path, inFileViewerRootedAtPath: "")
+                    }
+                }
+            } caption: {
+                Text("Saves the app’s recent log to a file and shows it in Finder.")
+            }
+
+            Divider()
+
+            settingRow(label: "Version:") {
+                Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Unknown")
+                    .textSelection(.enabled)
+            }
+
             Spacer()
             Divider()
             ResetButton(action: resetToDefaults)
@@ -71,18 +129,28 @@ struct GeneralSettingsView: View {
 }
 
 struct KeyboardShortcutsView: View {
+    @AppStorage("optionClickTogglesLights") private var optionClickTogglesLights = true
+
     var body: some View {
         VStack(spacing: 20) {
+            settingRow(label: "Menu Bar Icon:") {
+                Toggle("Option-click turns all lights on or off", isOn: $optionClickTogglesLights)
+            } caption: {
+                Text("A plain click still opens the panel.")
+            }
+
+            Divider()
+
             shortcutRow(
                 label: "Toggle Lights:",
                 shortcut: .toggleLights,
-                caption: "Toggle lights on/off."
+                caption: "Toggle lights on/off.",
             )
 
             shortcutRow(
                 label: "Toggle Night Shift Sync:",
                 shortcut: .toggleNightShiftSync,
-                caption: "Toggle synchronization with macOS Night Shift."
+                caption: "Toggle synchronization with macOS Night Shift.",
             )
 
             Divider()
@@ -90,13 +158,13 @@ struct KeyboardShortcutsView: View {
             shortcutRow(
                 label: "Brightness Up:",
                 shortcut: .increaseBrightness,
-                caption: "Increase all lights' brightness."
+                caption: "Increase all lights' brightness.",
             )
 
             shortcutRow(
                 label: "Brightness Down:",
                 shortcut: .decreaseBrightness,
-                caption: "Decrease all lights' brightness."
+                caption: "Decrease all lights' brightness.",
             )
 
             Divider()
@@ -104,13 +172,13 @@ struct KeyboardShortcutsView: View {
             shortcutRow(
                 label: "Cooler:",
                 shortcut: .increaseTemperature,
-                caption: "Make lights cooler (more blue)."
+                caption: "Make lights cooler (more blue).",
             )
 
             shortcutRow(
                 label: "Warmer:",
                 shortcut: .decreaseTemperature,
-                caption: "Make lights warmer (more yellow)."
+                caption: "Make lights warmer (more yellow).",
             )
 
             Divider()
@@ -140,7 +208,7 @@ struct KeyboardShortcutsView: View {
 func settingRow(
     label: String,
     @ViewBuilder content: () -> some View,
-    @ViewBuilder caption: () -> some View = { EmptyView() }
+    @ViewBuilder caption: () -> some View = { EmptyView() },
 ) -> some View {
     HStack(alignment: .top) {
         Text(label)
@@ -148,7 +216,7 @@ func settingRow(
         VStack(alignment: .leading, spacing: 4) {
             content()
             caption()
-                .font(.caption)
+                .font(.callout)
                 .foregroundColor(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
