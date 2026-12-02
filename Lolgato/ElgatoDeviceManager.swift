@@ -136,6 +136,29 @@ class ElgatoDevice: ObservableObject, Identifiable, Equatable, Hashable {
         }
     }
 
+    /// Saves a new name on the light itself, so Control Center and other apps
+    /// show it too. An empty name clears it, and the model name shows instead.
+    func setDisplayName(_ newName: String) async throws {
+        guard case let .hostPort(host, port) = endpoint,
+              let url = URL.createFromNetworkEndpoint(host: host, port: port, path: "/elgato/accessory-info")
+        else {
+            throw FetchError.invalidEndpoint
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "PUT"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["displayName": newName])
+        logger.info("PUT \(url, privacy: .public) displayName")
+        let (_, response) = try await URLSession.shared.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200 ..< 300).contains(status) else {
+            throw FetchError.invalidResponse
+        }
+        await MainActor.run {
+            displayName = newName.isEmpty ? nil : newName
+        }
+    }
+
     func fetchAccessoryInfo() async throws {
         guard case let .hostPort(host, port) = endpoint else {
             throw FetchError.invalidEndpoint
@@ -684,6 +707,18 @@ class ElgatoDeviceManager: ObservableObject {
     }
 
     // MARK: - Device Persistence
+
+    /// Renames a light on the light itself, then saves the device list.
+    @MainActor
+    func rename(_ device: ElgatoDevice, to newName: String) async {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            try await device.setDisplayName(trimmed)
+            saveDevicesToPersistentStorage()
+        } catch {
+            logger.error("Failed to rename device \(device.name, privacy: .public): \(error.localizedDescription, privacy: .public)")
+        }
+    }
 
     @MainActor
     func saveDevicesToPersistentStorage() {

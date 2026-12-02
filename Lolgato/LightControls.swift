@@ -38,7 +38,9 @@ struct LightControlsPanel: View {
                            shortcuts: presetShortcuts)
                 Divider()
                 ForEach(lights, id: \.id) { light in
-                    LightRow(light: light, senders: senders)
+                    LightRow(light: light, senders: senders) { newName in
+                        Task { await deviceManager.rename(light, to: newName) }
+                    }
                 }
             }
         }
@@ -174,12 +176,40 @@ private struct AllLightsRow: View {
 struct LightRow: View {
     @ObservedObject var light: ElgatoDevice
     @ObservedObject var senders: LightSenders
+    /// Saves a new name to the light (right-click the name > Rename…).
+    var onRename: ((String) -> Void)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isRenaming = false
+    @State private var newName = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(light.name).font(.subheadline.weight(.medium))
+                    .contextMenu {
+                        if onRename != nil {
+                            Button("Rename…") {
+                                newName = light.displayName ?? ""
+                                isRenaming = true
+                            }
+                        }
+                    }
+                    .popover(isPresented: $isRenaming, arrowEdge: .bottom) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Rename Light").font(.headline)
+                            TextField("Name", text: $newName, prompt: Text(light.productName))
+                                .frame(width: 200)
+                                .onSubmit(commitRename)
+                            HStack {
+                                Spacer()
+                                Button("Cancel") { isRenaming = false }
+                                    .keyboardShortcut(.cancelAction)
+                                Button("Rename", action: commitRename)
+                                    .keyboardShortcut(.defaultAction)
+                            }
+                        }
+                        .padding()
+                    }
                 if !light.isOnline {
                     Text("Offline").font(.caption).foregroundStyle(.secondary)
                 }
@@ -216,6 +246,11 @@ struct LightRow: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: light.isOn)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(light.isOnline ? light.name : "\(light.name), offline")
+    }
+
+    private func commitRename() {
+        isRenaming = false
+        onRename?(newName)
     }
 }
 
