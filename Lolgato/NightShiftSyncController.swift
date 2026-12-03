@@ -15,7 +15,7 @@ class NightShiftSyncController {
     private var cancellables: Set<AnyCancellable> = []
     private let logger = Logger(
         subsystem: Bundle.main.bundleIdentifier!,
-        category: "NightShiftSyncController"
+        category: "NightShiftSyncController",
     )
 
     private var blueLightClient: AnyObject?
@@ -24,6 +24,12 @@ class NightShiftSyncController {
     private var syncTimer: Timer?
     private var lastNightShiftState: (enabled: Bool, active: Bool) = (false, false)
     private var lastStrength: Float = -1.0 // Track strength changes, init with invalid value
+    /// The Night Shift period and preset last applied, e.g. "night:<uuid>",
+    /// so each preset is applied once per switch and manual changes stick.
+    private var lastAppliedPresetKey: String?
+    /// True while the lights are being read before Night Shift changes them,
+    /// so the warmth-follow code waits instead of changing them mid-read.
+    private var isSavingSnapshot = false
 
     init(deviceManager: ElgatoDeviceManager, appState: AppState) {
         self.deviceManager = deviceManager
@@ -79,9 +85,10 @@ class NightShiftSyncController {
             .store(in: &cancellables)
     }
 
-    // New handler function to manage state changes
+    /// New handler function to manage state changes
     private func syncStateDidChange(to enabled: Bool) {
         logger.debug("🎯 syncStateDidChange called with enabled: \(enabled)")
+        lastAppliedPresetKey = nil
         if enabled {
             startPeriodicSync()
             updateLightTemperatureForNightShift()
@@ -136,7 +143,7 @@ class NightShiftSyncController {
         let statusSize = 48
         let statusPtr = UnsafeMutableRawPointer.allocate(
             byteCount: statusSize,
-            alignment: MemoryLayout<Int>.alignment
+            alignment: MemoryLayout<Int>.alignment,
         )
         defer { statusPtr.deallocate() }
         statusPtr.initializeMemory(as: UInt8.self, repeating: 0, count: statusSize)
@@ -182,17 +189,12 @@ class NightShiftSyncController {
             lastNightShiftState = currentState
         }
 
-        if !enabled || !active {
-            // When Night Shift is disabled, revert to a neutral temperature
-            let defaultTemperature = 6500 // Neutral daylight temperature
-            if lastSyncedTemperature != defaultTemperature {
-                lastSyncedTemperature = defaultTemperature
-                Task { @MainActor in
-                    await deviceManager.setAllLightsTemperature(defaultTemperature)
-                }
-            }
-            return
-        }
+        let isNight = enabled && active
+        handlePeriodChange(isNight: isNight)
+        // Warmth follows Night Shift's strength only at night, and only when
+        // "Match Screen Warmth" is chosen (stored as an empty value).
+        let nightChoice = UserDefaults.standard.string(forKey: NightShiftPresetKeys.night) ?? ""
+        guard isNight, nightChoice.isEmpty, !isSavingSnapshot else { return }
 
         // Try to get the strength value which determines warmth
         var strength: Float = 0.0 // Default value if call fails
@@ -216,7 +218,7 @@ class NightShiftSyncController {
             if !success {
                 logger
                     .warning(
-                        "getStrength: returned false. Invalidating client and reusing last known strength."
+                        "getStrength: returned false. Invalidating client and reusing last known strength.",
                     )
                 invalidateBlueLightClient()
                 // On failure, reuse the last known good strength to prevent jumps.
@@ -254,11 +256,64 @@ class NightShiftSyncController {
         if lastSyncedTemperature != elgatoKelvin {
             logger
                 .info(
-                    "Night Shift temperature changed: \(nightShiftKelvin)K (strength: \(strength)) → Elgato: \(elgatoKelvin)K"
+                    "Night Shift temperature changed: \(nightShiftKelvin)K (strength: \(strength)) → Elgato: \(elgatoKelvin)K",
                 )
             lastSyncedTemperature = elgatoKelvin
             Task { @MainActor in
                 await deviceManager.setAllLightsTemperature(elgatoKelvin)
+            }
+        }
+    }
+
+    /// Runs once each time Night Shift turns on or off, or a menu choice changes.
+    ///
+    /// Turning on: remembers every light's state (saved to disk, so a restart
+    /// overnight keeps it), then applies the chosen preset, if any.
+    /// Turning off: puts the lights back as remembered ("Restore Previous Settings"),
+    /// applies the chosen preset, or does nothing.
+    private func handlePeriodChange(isNight: Bool) {
+        let defaults = UserDefaults.standard
+        let choice = defaults.string(forKey: isNight ? NightShiftPresetKeys.night : NightShiftPresetKeys.day) ?? ""
+        let key = "\(isNight ? "night" : "day"):\(choice)"
+        guard key != lastAppliedPresetKey else { return }
+        lastAppliedPresetKey = key
+        lastSyncedTemperature = 0
+        let needsSnapshot = isNight && NightShiftSnapshot.load() == nil
+        if needsSnapshot {
+            isSavingSnapshot = true
+        }
+        Task { @MainActor in
+            let store = PresetStore.shared
+            if isNight {
+                if needsSnapshot {
+                    // Read each light first: it may have been changed in
+                    // another app since Lolgato last looked.
+                    await self.deviceManager.refreshAllLights()
+                    NightShiftSnapshot.save(self.deviceManager.devices.filter(\.isManaged))
+                    self.isSavingSnapshot = false
+                    self.logger.info("Night Shift on: remembered the lights' settings")
+                }
+                if let preset = store.presets.first(where: { $0.id.uuidString == choice }) {
+                    self.logger.info("Night Shift on: applying preset \(preset.name, privacy: .public)")
+                    await self.deviceManager.apply(preset)
+                }
+            } else {
+                let snapshot = NightShiftSnapshot.load()
+                NightShiftSnapshot.clear()
+                switch choice {
+                case NightShiftPresetKeys.doNothing:
+                    break
+                case "":
+                    if let snapshot {
+                        self.logger.info("Night Shift off: restoring the lights' previous settings")
+                        await self.deviceManager.apply(snapshot)
+                    }
+                default:
+                    if let preset = store.presets.first(where: { $0.id.uuidString == choice }) {
+                        self.logger.info("Night Shift off: applying preset \(preset.name, privacy: .public)")
+                        await self.deviceManager.apply(preset)
+                    }
+                }
             }
         }
     }

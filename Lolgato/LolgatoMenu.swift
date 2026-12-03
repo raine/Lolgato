@@ -1,77 +1,44 @@
-import SettingsAccess
 import SwiftUI
-
-struct DeviceRow: View {
-    @ObservedObject var device: ElgatoDevice
-
-    var body: some View {
-        Text(device.name)
-            .font(.subheadline)
-    }
-}
 
 struct LolgatoMenu: View {
     @ObservedObject var appState: AppState
     @ObservedObject var deviceManager: ElgatoDeviceManager
+    let closePanel: () -> Void
     let updateChecker = GitHubUpdateChecker()
 
-    var readyDevices: [ElgatoDevice] {
-        deviceManager.devices.filter { !$0.macAddress.isEmpty }
-    }
-
     var body: some View {
-        VStack(alignment: .leading) {
-            Text("Devices:")
-                .font(.headline)
-            if readyDevices.isEmpty {
-                Text("No devices found")
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-            } else {
-                ForEach(readyDevices, id: \.id) { device in
-                    DeviceRow(device: device)
+        VStack(alignment: .leading, spacing: 0) {
+            LightControlsPanel(deviceManager: deviceManager, onAddPreset: {
+                closePanel()
+                SettingsNavigator.shared.openToSavePreset()
+            })
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+
+            Divider().padding(.horizontal, 10)
+
+            VStack(alignment: .leading, spacing: 0) {
+                Button {
+                    closePanel()
+                    openSettingsWindow()
+                } label: {
+                    MenuRowLabel("Settings…", shortcut: "⌘,")
                 }
-            }
-
-            Divider()
-
-            Toggle("Lights on with Camera", isOn: $appState.lightsOnWithCamera)
-            Toggle("Lights off on Sleep", isOn: $appState.lightsOffOnSleep)
-            Toggle("Sync with Night Shift", isOn: $appState.syncWithNightShift)
-
-            Divider()
-
-            Button("Check for Updates...", action: checkForUpdates)
-            Group {
-                if #available(macOS 14.0, *) {
-                    SettingsLink {
-                        Text("Settings...")
-                    } preAction: {
-                        NSApp.activate(ignoringOtherApps: true)
-                    } postAction: {}
-                } else {
-                    Button(action: {
-                        NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
-                    }, label: {
-                        Text("Settings...")
-                    })
+                .buttonStyle(MenuRowStyle())
+                .keyboardShortcut(",", modifiers: .command)
+                Button(action: checkForUpdates) { MenuRowLabel("Check for Updates…") }
+                    .buttonStyle(MenuRowStyle())
+                Divider().padding(.horizontal, 4).padding(.vertical, 4)
+                Button { NSApplication.shared.terminate(nil) } label: {
+                    MenuRowLabel("Quit Lolgato", shortcut: "⌘Q")
                 }
+                .buttonStyle(MenuRowStyle())
+                .keyboardShortcut("q", modifiers: .command)
             }
-            .keyboardShortcut(",", modifiers: .command)
-            Button("Export Debug Logs", action: exportLogs)
-
-            Divider()
-
-            Text("Version \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")")
-                .foregroundColor(.secondary)
-
-            Button("Quit") {
-                NSApplication.shared.terminate(nil)
-            }
-            .keyboardShortcut("Q", modifiers: .command)
+            .padding(6)
         }
-        .padding()
-        .frame(width: 250)
+        .frame(width: 300)
+        .onExitCommand { closePanel() }
     }
 
     func checkForUpdates() {
@@ -85,10 +52,56 @@ struct LolgatoMenu: View {
             }
         }
     }
+}
 
-    func exportLogs() {
-        if let fileURL = writeLogsToTemp() {
-            NSWorkspace.shared.selectFile(fileURL.path, inFileViewerRootedAtPath: "")
+/// A row label shaped like a native menu item, with an optional shortcut hint.
+private struct MenuRowLabel: View {
+    let title: String
+    var shortcut: String?
+
+    init(_ title: String, shortcut: String? = nil) {
+        self.title = title
+        self.shortcut = shortcut
+    }
+
+    var body: some View {
+        HStack {
+            Text(title)
+            Spacer()
+            if let shortcut {
+                Text(shortcut).foregroundStyle(.secondary).accessibilityHidden(true)
+            }
+        }
+        .contentShape(Rectangle())
+    }
+}
+
+/// Highlights the row on hover, like an item in a native menu.
+private struct MenuRowStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        MenuRow(configuration: configuration)
+    }
+
+    private struct MenuRow: View {
+        let configuration: ButtonStyleConfiguration
+        @State private var hovering = false
+        @Environment(\.isFocused) private var focused
+        private var highlighted: Bool {
+            hovering || focused
+        }
+
+        var body: some View {
+            configuration.label
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .foregroundStyle(highlighted ? Color.white : Color.primary)
+                .background(
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(highlighted ? Color.accentColor : Color.clear),
+                )
+                .focusEffectDisabled()
+                .onHover { hovering = $0 }
         }
     }
 }

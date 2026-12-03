@@ -17,7 +17,7 @@ struct StoredDeviceInfo: Codable {
         lastSeen: Date = Date(),
         displayName: String? = nil,
         isManaged: Bool = true,
-        order: Int = 0
+        order: Int = 0,
     ) {
         self.ipAddress = ipAddress
         self.port = port
@@ -49,7 +49,7 @@ class ElgatoDevice: ObservableObject, Identifiable, Equatable, Hashable {
     let endpoint: NWEndpoint
     var isOnline: Bool = true
     var lastSeen: Date = .init()
-    var isOn: Bool = false
+    @Published var isOn: Bool = false
     var order: Int = 0
 
     @Published var productName: String
@@ -60,7 +60,9 @@ class ElgatoDevice: ObservableObject, Identifiable, Equatable, Hashable {
     private var internalTemp: Int = 244 // Internal Elgato scale (143-344)
     @Published var macAddress: String
 
-    var id: NWEndpoint { endpoint }
+    var id: NWEndpoint {
+        endpoint
+    }
 
     var name: String {
         displayName ?? productName
@@ -89,6 +91,31 @@ class ElgatoDevice: ObservableObject, Identifiable, Equatable, Hashable {
         case missingRequiredField(String)
     }
 
+    /// Sends a request to a light, trying up to three times. A light that is
+    /// off can doze on Wi-Fi and miss the first request, so each try gives up
+    /// after 3 seconds instead of the default 60. Every request is a GET or a
+    /// PUT of the full state, so repeating one is safe.
+    static func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        var request = request
+        request.timeoutInterval = 3
+        var lastError: Error = URLError(.unknown)
+        for attempt in 1 ... 3 {
+            do {
+                return try await URLSession.shared.data(for: request)
+            } catch let error as URLError where retryable.contains(error.code) {
+                lastError = error
+                Logger(subsystem: Bundle.main.bundleIdentifier!, category: "ElgatoDevice")
+                    .warning("Try \(attempt) of 3 failed for \(request.url?.host() ?? "?", privacy: .public): \(error.localizedDescription, privacy: .public)")
+                if attempt < 3 { try await Task.sleep(nanoseconds: 300_000_000) }
+            }
+        }
+        throw lastError
+    }
+
+    private static let retryable: Set<URLError.Code> = [
+        .timedOut, .networkConnectionLost, .cannotConnectToHost, .notConnectedToInternet, .cannotFindHost,
+    ]
+
     func fetchLightInfo() async throws {
         struct LightResponse: Codable {
             let numberOfLights: Int
@@ -114,7 +141,7 @@ class ElgatoDevice: ObservableObject, Identifiable, Equatable, Hashable {
 
         do {
             logger.info("GET \(url, privacy: .public)")
-            let (data, _) = try await URLSession.shared.data(from: url)
+            let (data, _) = try await Self.send(URLRequest(url: url))
             let json = try JSONDecoder().decode(LightResponse.self, from: data)
 
             guard let lightStatus = json.lights.first else {
@@ -134,6 +161,29 @@ class ElgatoDevice: ObservableObject, Identifiable, Equatable, Hashable {
         }
     }
 
+    /// Saves a new name on the light itself, so Control Center and other apps
+    /// show it too. An empty name clears it, and the model name shows instead.
+    func setDisplayName(_ newName: String) async throws {
+        guard case let .hostPort(host, port) = endpoint,
+              let url = URL.createFromNetworkEndpoint(host: host, port: port, path: "/elgato/accessory-info")
+        else {
+            throw FetchError.invalidEndpoint
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "PUT"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["displayName": newName])
+        logger.info("PUT \(url, privacy: .public) displayName")
+        let (_, response) = try await Self.send(request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200 ..< 300).contains(status) else {
+            throw FetchError.invalidResponse
+        }
+        await MainActor.run {
+            displayName = newName.isEmpty ? nil : newName
+        }
+    }
+
     func fetchAccessoryInfo() async throws {
         guard case let .hostPort(host, port) = endpoint else {
             throw FetchError.invalidEndpoint
@@ -146,7 +196,7 @@ class ElgatoDevice: ObservableObject, Identifiable, Equatable, Hashable {
 
         do {
             logger.info("GET \(url, privacy: .public)")
-            let (data, _) = try await URLSession.shared.data(from: url)
+            let (data, _) = try await Self.send(URLRequest(url: url))
             let json = try JSONSerialization.jsonObject(with: data, options: []) as? [String: Any]
 
             guard let json else {
@@ -210,7 +260,7 @@ class ElgatoDevice: ObservableObject, Identifiable, Equatable, Hashable {
         request.httpBody = try JSONSerialization.data(withJSONObject: data)
 
         do {
-            let (responseData, _) = try await URLSession.shared.data(for: request)
+            let (responseData, _) = try await Self.send(request)
             let json = try JSONSerialization.jsonObject(with: responseData, options: []) as? [String: Any]
 
             guard let lights = json?["lights"] as? [[String: Any]],
@@ -240,13 +290,15 @@ class ElgatoDevice: ObservableObject, Identifiable, Equatable, Hashable {
         try await setBrightness(newBrightness)
     }
 
+    /// The light stores temperature in mireds (1,000,000 / Kelvin), 143 to 344.
+    /// Both directions use the same formula without rounding to 100K, so
+    /// reading a light and writing the value back leaves it unchanged.
     private func internalFromKelvin(_ kelvin: Int) -> Int {
-        Int(round(987_007 * pow(Double(kelvin), -0.999)))
+        min(344, max(143, Int((1_000_000 / Double(kelvin)).rounded())))
     }
 
     private func kelvinFromInternal(_ internal: Int) -> Int {
-        let kelvin = round(1_000_000 * pow(Double(`internal`), -1.0) / 100) * 100
-        return Int(kelvin)
+        Int((1_000_000 / Double(max(`internal`, 1))).rounded())
     }
 
     func setTemperature(_ kelvin: Int) async throws {
@@ -273,7 +325,7 @@ class ElgatoDevice: ObservableObject, Identifiable, Equatable, Hashable {
         request.httpBody = try JSONSerialization.data(withJSONObject: data)
 
         do {
-            let (responseData, _) = try await URLSession.shared.data(for: request)
+            let (responseData, _) = try await Self.send(request)
             let json = try JSONSerialization.jsonObject(with: responseData, options: []) as? [String: Any]
 
             guard let lights = json?["lights"] as? [[String: Any]],
@@ -304,6 +356,32 @@ class ElgatoDevice: ObservableObject, Identifiable, Equatable, Hashable {
         try await setTemperature(newTemp)
     }
 
+    /// Sends any of power, brightness and temperature in one request without
+    /// reading the reply back into the published values. Sliders and switches
+    /// set those values themselves first, so a late reply can't move them back.
+    func apply(on: Bool? = nil, brightness: Int? = nil, kelvin: Int? = nil) async throws {
+        guard case let .hostPort(host, port) = endpoint,
+              let url = URL.createFromNetworkEndpoint(host: host, port: port, path: "/elgato/lights")
+        else {
+            throw LightControlError.invalidEndpoint
+        }
+        var light: [String: Any] = [:]
+        if let on {
+            light["on"] = on ? 1 : 0
+        }
+        if let brightness {
+            light["brightness"] = brightness
+        }
+        if let kelvin {
+            light["temperature"] = internalFromKelvin(kelvin)
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "PUT"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["numberOfLights": 1, "lights": [light]])
+        _ = try await Self.send(request)
+    }
+
     private func setLightState(on: Bool) async throws {
         guard case let .hostPort(host, port) = endpoint else {
             throw LightControlError.invalidEndpoint
@@ -322,7 +400,7 @@ class ElgatoDevice: ObservableObject, Identifiable, Equatable, Hashable {
         request.httpBody = try JSONSerialization.data(withJSONObject: data)
 
         do {
-            let (responseData, _) = try await URLSession.shared.data(for: request)
+            let (responseData, _) = try await Self.send(request)
             let json = try JSONSerialization.jsonObject(with: responseData, options: []) as? [String: Any]
 
             guard let lights = json?["lights"] as? [[String: Any]],
@@ -369,7 +447,7 @@ class ElgatoDeviceManager: ObservableObject {
             } catch {
                 logger
                     .error(
-                        "Discovery stream ended with error: \(error.localizedDescription, privacy: .public)"
+                        "Discovery stream ended with error: \(error.localizedDescription, privacy: .public)",
                     )
             }
             logger.info("Discovery stream ended")
@@ -449,7 +527,7 @@ class ElgatoDeviceManager: ObservableObject {
             await MainActor.run {
                 logger
                     .error(
-                        "Failed to fetch initial state for device: \(device.endpoint.debugDescription, privacy: .public), error: \(error.localizedDescription, privacy: .public)"
+                        "Failed to fetch initial state for device: \(device.endpoint.debugDescription, privacy: .public), error: \(error.localizedDescription, privacy: .public)",
                     )
             }
         }
@@ -481,14 +559,14 @@ class ElgatoDeviceManager: ObservableObject {
                         await MainActor.run {
                             self.logger
                                 .info(
-                                    "Updated status for device \(device.name, privacy: .public): \(device.isOn ? "on" : "off")"
+                                    "Updated status for device \(device.name, privacy: .public): \(device.isOn ? "on" : "off")",
                                 )
                         }
                     } catch {
                         await MainActor.run {
                             self.logger
                                 .error(
-                                    "Failed to update status for device \(device.name, privacy: .public): \(error.localizedDescription)"
+                                    "Failed to update status for device \(device.name, privacy: .public): \(error.localizedDescription)",
                                 )
                         }
                     }
@@ -512,19 +590,17 @@ class ElgatoDeviceManager: ObservableObject {
                                     self.logger.info("Turned off device \(device.name, privacy: .public)")
                                 }
                             }
-                        } else {
-                            if !device.isOn {
-                                try await device.turnOn()
-                                await MainActor.run {
-                                    self.logger.info("Turned on device \(device.name, privacy: .public)")
-                                }
+                        } else if !device.isOn {
+                            try await device.turnOn()
+                            await MainActor.run {
+                                self.logger.info("Turned on device \(device.name, privacy: .public)")
                             }
                         }
                     } catch {
                         await MainActor.run {
                             self.logger
                                 .error(
-                                    "Failed to toggle device \(device.name, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                                    "Failed to toggle device \(device.name, privacy: .public): \(error.localizedDescription, privacy: .public)",
                                 )
                         }
                     }
@@ -532,6 +608,62 @@ class ElgatoDeviceManager: ObservableObject {
             }
         }
 
+        objectWillChange.send()
+    }
+
+    /// Turns every managed light off if any is on, otherwise on, using the
+    /// state already shown on screen so it happens at once.
+    @MainActor
+    func flipAllLights() async {
+        let onlineDevices = devices.filter { $0.isOnline && $0.isManaged }
+        let turnOn = !onlineDevices.contains { $0.isOn }
+        logger.info("Turning all lights \(turnOn ? "on" : "off", privacy: .public)")
+        for device in onlineDevices {
+            device.isOn = turnOn
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for device in onlineDevices {
+                group.addTask {
+                    do {
+                        try await device.apply(on: turnOn)
+                    } catch {
+                        await MainActor.run {
+                            self.logger.error("Failed to switch \(device.name, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads the current state of every managed light that is online.
+    @MainActor
+    func refreshAllLights() async {
+        let onlineDevices = devices.filter { $0.isOnline && $0.isManaged }
+        await withTaskGroup(of: Void.self) { group in
+            for device in onlineDevices {
+                group.addTask { try? await device.fetchLightInfo() }
+            }
+        }
+    }
+
+    /// Turns every managed light that is online on or off.
+    @MainActor
+    func setAllLights(on: Bool) async {
+        let onlineDevices = devices.filter { $0.isOnline && $0.isManaged }
+        await withTaskGroup(of: Void.self) { group in
+            for device in onlineDevices {
+                group.addTask {
+                    do {
+                        try await on ? device.turnOn() : device.turnOff()
+                    } catch {
+                        await MainActor.run {
+                            self.logger.error("Failed to turn \(on ? "on" : "off", privacy: .public) device \(device.name, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                        }
+                    }
+                }
+            }
+        }
         objectWillChange.send()
     }
 
@@ -549,14 +681,14 @@ class ElgatoDeviceManager: ObservableObject {
                         await MainActor.run {
                             self.logger
                                 .info(
-                                    "Set brightness to \(brightness) for device \(device.name, privacy: .public)"
+                                    "Set brightness to \(brightness) for device \(device.name, privacy: .public)",
                                 )
                         }
                     } catch {
                         await MainActor.run {
                             self.logger
                                 .error(
-                                    "Failed to set brightness for device \(device.name, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                                    "Failed to set brightness for device \(device.name, privacy: .public): \(error.localizedDescription, privacy: .public)",
                                 )
                         }
                     }
@@ -581,14 +713,14 @@ class ElgatoDeviceManager: ObservableObject {
                         await MainActor.run {
                             self.logger
                                 .info(
-                                    "Set temperature to \(temperature) for device \(device.name, privacy: .public)"
+                                    "Set temperature to \(temperature) for device \(device.name, privacy: .public)",
                                 )
                         }
                     } catch {
                         await MainActor.run {
                             self.logger
                                 .error(
-                                    "Failed to set temperature for device \(device.name, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                                    "Failed to set temperature for device \(device.name, privacy: .public): \(error.localizedDescription, privacy: .public)",
                                 )
                         }
                     }
@@ -600,6 +732,18 @@ class ElgatoDeviceManager: ObservableObject {
     }
 
     // MARK: - Device Persistence
+
+    /// Renames a light on the light itself, then saves the device list.
+    @MainActor
+    func rename(_ device: ElgatoDevice, to newName: String) async {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            try await device.setDisplayName(trimmed)
+            saveDevicesToPersistentStorage()
+        } catch {
+            logger.error("Failed to rename device \(device.name, privacy: .public): \(error.localizedDescription, privacy: .public)")
+        }
+    }
 
     @MainActor
     func saveDevicesToPersistentStorage() {
@@ -677,7 +821,7 @@ class ElgatoDeviceManager: ObservableObject {
                     } catch {
                         logger
                             .warning(
-                                "Failed to connect to stored device \(storedDevice.ipAddress, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                                "Failed to connect to stored device \(storedDevice.ipAddress, privacy: .public): \(error.localizedDescription, privacy: .public)",
                             )
                     }
                 }
@@ -746,7 +890,7 @@ class ElgatoDeviceManager: ObservableObject {
                     newDevice.lastSeen = Date()
                     logger
                         .info(
-                            "Successfully connected to manually added device: \(newDevice.name, privacy: .public)"
+                            "Successfully connected to manually added device: \(newDevice.name, privacy: .public)",
                         )
                     newDeviceDiscovered.send(newDevice)
                     saveDevicesToPersistentStorage()
@@ -756,7 +900,7 @@ class ElgatoDeviceManager: ObservableObject {
                 await MainActor.run {
                     logger
                         .error(
-                            "Failed to connect to manually added device at \(ipAddress, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                            "Failed to connect to manually added device at \(ipAddress, privacy: .public): \(error.localizedDescription, privacy: .public)",
                         )
                     objectWillChange.send()
                 }
@@ -765,7 +909,7 @@ class ElgatoDeviceManager: ObservableObject {
 
         logger
             .info(
-                "Added device with endpoint \(endpoint.debugDescription, privacy: .public) - attempting connection"
+                "Added device with endpoint \(endpoint.debugDescription, privacy: .public) - attempting connection",
             )
         return true
     }
@@ -779,12 +923,12 @@ class ElgatoDeviceManager: ObservableObject {
 
             logger
                 .info(
-                    "Device \(device.name, privacy: .public) management status changed to: \(isManaged ? "managed" : "unmanaged")"
+                    "Device \(device.name, privacy: .public) management status changed to: \(isManaged ? "managed" : "unmanaged")",
                 )
         }
     }
 
-    // Helper method to validate IP address format
+    /// Helper method to validate IP address format
     private func isValidIPAddress(_ ipAddress: String) -> Bool {
         // Basic IPv4 validation pattern
         let ipv4Pattern =
@@ -817,8 +961,11 @@ class ElgatoDeviceManager: ObservableObject {
     private func resubscribeToDeviceChanges() {
         deviceCancellables.removeAll()
         for device in devices {
+            // DispatchQueue.main, not RunLoop.main: the run loop holds back
+            // default-mode work while a slider is dragged, which froze the
+            // All Lights controls until the drag ended.
             device.objectWillChange
-                .receive(on: RunLoop.main)
+                .receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in
                     self?.objectWillChange.send()
                 }

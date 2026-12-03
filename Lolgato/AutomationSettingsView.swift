@@ -42,7 +42,7 @@ struct AutomationSettingsView: View {
                                     } else {
                                         appState.selectedCamera = nil
                                     }
-                                }
+                                },
                             )) {
                                 Text("Choose your desk camera...").tag("")
                                 ForEach(cameraMonitor.availableCameras) { camera in
@@ -70,9 +70,13 @@ struct AutomationSettingsView: View {
             }
 
             settingRow(label: "Night Shift:") {
-                Toggle("Sync with Night Shift", isOn: $appState.syncWithNightShift)
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle("Sync with Night Shift", isOn: $appState.syncWithNightShift)
+                    NightShiftPresetPickers()
+                        .disabled(!appState.syncWithNightShift)
+                }
             } caption: {
-                Text("Automatically adjust light temperature to match macOS Night Shift.")
+                EmptyView()
             }
 
             Spacer()

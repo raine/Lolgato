@@ -41,7 +41,7 @@ struct DeviceSettingsView: View {
                 Button(action: {
                     isAddingDevice = true
                 }) {
-                    Label("Add Device", systemImage: "plus")
+                    Label("Add Device…", systemImage: "plus")
                 }
                 .buttonStyle(.bordered)
                 .help("Add device manually")
@@ -73,12 +73,11 @@ struct DeviceSettingsView: View {
             } else {
                 deviceTable
             }
-
-            if isAddingDevice {
-                addDeviceSection
-            }
         }
         .padding()
+        .sheet(isPresented: $isAddingDevice, onDismiss: { newDeviceAddress = "" }) {
+            addDeviceSection
+        }
         .alert("Error Adding Device", isPresented: $showingAddDeviceError) {
             Button("OK") { showingAddDeviceError = false }
         } message: {
@@ -104,14 +103,14 @@ struct DeviceSettingsView: View {
                         let ipAddress = host.debugDescription.split(separator: "%").first
                             .map(String.init) ?? host.debugDescription
                         Text(
-                            "Are you sure you want to remove the device at IP address \(ipAddress) from your device list?"
+                            "Are you sure you want to remove the device at IP address \(ipAddress) from your device list?",
                         )
                     } else {
                         Text("Are you sure you want to remove this unnamed device from your device list?")
                     }
                 } else {
                     Text(
-                        "Are you sure you want to remove '\(device.name)' from your device list?"
+                        "Are you sure you want to remove '\(device.name)' from your device list?",
                     )
                 }
             } else {
@@ -136,12 +135,12 @@ struct DeviceSettingsView: View {
                         Task { @MainActor in
                             deviceManager.setDeviceManaged(device, isManaged: newValue)
                         }
-                    }
+                    },
                 ))
                 .labelsHidden()
                 .toggleStyle(.checkbox)
                 .help(
-                    "When checked, this device will be controlled by the app. When unchecked, the app will never control this device."
+                    "When checked, this device will be controlled by the app. When unchecked, the app will never control this device.",
                 )
             }
             .width(55)
@@ -152,7 +151,7 @@ struct DeviceSettingsView: View {
                         .foregroundColor(.secondary)
                         .italic()
                 } else {
-                    Text(device.name)
+                    DeviceNameField(device: device, deviceManager: deviceManager)
                 }
             }
             .width(min: 100, ideal: 130)
@@ -203,44 +202,29 @@ struct DeviceSettingsView: View {
         }
     }
 
+    /// Shown as a sheet so it always fits, whatever the window size.
     private var addDeviceSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Divider()
-                .padding(.vertical, 8)
-
-            Text("Add Device Manually")
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Add Device")
                 .font(.headline)
-
-            Text(
-                "Devices are normally discovered automatically. If a device isn't found, you can add it manually using its IP address."
-            )
-            .font(.caption)
-            .foregroundColor(.secondary)
-            .padding(.bottom, 4)
-
-            Text("Enter the IP address of your Elgato device:")
-                .font(.caption)
-                .foregroundColor(.secondary)
-
+            Text("Lights are usually found automatically. If one isn't, enter its IP address.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            TextField("IP Address", text: $newDeviceAddress, prompt: Text("192.168.1.100"))
+                .textFieldStyle(.roundedBorder)
+                .disableAutocorrection(true)
+                .onSubmit { addDeviceManually() }
             HStack {
-                TextField("IP Address (e.g. 192.168.1.100)", text: $newDeviceAddress)
-                    .textFieldStyle(RoundedBorderTextFieldStyle())
-                    .onSubmit {
-                        addDeviceManually()
-                    }
-                    .disableAutocorrection(true)
-
-                Button("Add") {
-                    addDeviceManually()
-                }
-                .disabled(newDeviceAddress.isEmpty)
-
-                Button("Cancel") {
-                    isAddingDevice = false
-                    newDeviceAddress = ""
-                }
+                Spacer()
+                Button("Cancel") { isAddingDevice = false }
+                    .keyboardShortcut(.cancelAction)
+                Button("Add") { addDeviceManually() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(newDeviceAddress.isEmpty)
             }
         }
+        .padding(20)
+        .frame(width: 340)
     }
 
     private func addDeviceManually() {
@@ -328,5 +312,49 @@ struct DeviceSettingsView: View {
 
     private struct TimeoutError: Error {
         let message = "Operation timed out"
+    }
+}
+
+/// The light's name, editable in place. Return or clicking away saves it to
+/// the light; Escape puts the old name back.
+private struct DeviceNameField: View {
+    @ObservedObject var device: ElgatoDevice
+    let deviceManager: ElgatoDeviceManager
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        TextField("Name", text: $text, prompt: Text(device.productName))
+            .textFieldStyle(.plain)
+            .focused($focused)
+            .help("Click to rename this light")
+            .accessibilityLabel("Name")
+            .onAppear { text = device.displayName ?? "" }
+            .onChange(of: device.displayName) { _, newValue in
+                if !focused {
+                    text = newValue ?? ""
+                }
+            }
+            .onSubmit(save)
+            .onChange(of: focused) { _, isFocused in
+                if !isFocused {
+                    save()
+                }
+            }
+            .onExitCommand {
+                text = device.displayName ?? ""
+                focused = false
+            }
+            .contextMenu {
+                Button("Rename…") {
+                    DispatchQueue.main.async { focused = true }
+                }
+            }
+    }
+
+    private func save() {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed != (device.displayName ?? "") else { return }
+        Task { await deviceManager.rename(device, to: trimmed) }
     }
 }

@@ -49,7 +49,7 @@ class GitHubUpdateChecker {
 
             if let match = versionRegex.firstMatch(
                 in: urlString,
-                range: NSRange(urlString.startIndex..., in: urlString)
+                range: NSRange(urlString.startIndex..., in: urlString),
             ) {
                 let versionRange = Range(match.range(at: 1), in: urlString)!
                 let latestVersion = String(urlString[versionRange])
