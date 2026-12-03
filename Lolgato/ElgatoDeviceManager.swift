@@ -91,6 +91,31 @@ class ElgatoDevice: ObservableObject, Identifiable, Equatable, Hashable {
         case missingRequiredField(String)
     }
 
+    /// Sends a request to a light, trying up to three times. A light that is
+    /// off can doze on Wi-Fi and miss the first request, so each try gives up
+    /// after 3 seconds instead of the default 60. Every request is a GET or a
+    /// PUT of the full state, so repeating one is safe.
+    static func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        var request = request
+        request.timeoutInterval = 3
+        var lastError: Error = URLError(.unknown)
+        for attempt in 1 ... 3 {
+            do {
+                return try await URLSession.shared.data(for: request)
+            } catch let error as URLError where retryable.contains(error.code) {
+                lastError = error
+                Logger(subsystem: Bundle.main.bundleIdentifier!, category: "ElgatoDevice")
+                    .warning("Try \(attempt) of 3 failed for \(request.url?.host() ?? "?", privacy: .public): \(error.localizedDescription, privacy: .public)")
+                if attempt < 3 { try await Task.sleep(nanoseconds: 300_000_000) }
+            }
+        }
+        throw lastError
+    }
+
+    private static let retryable: Set<URLError.Code> = [
+        .timedOut, .networkConnectionLost, .cannotConnectToHost, .notConnectedToInternet, .cannotFindHost,
+    ]
+
     func fetchLightInfo() async throws {
         struct LightResponse: Codable {
             let numberOfLights: Int
@@ -116,7 +141,7 @@ class ElgatoDevice: ObservableObject, Identifiable, Equatable, Hashable {
 
         do {
             logger.info("GET \(url, privacy: .public)")
-            let (data, _) = try await URLSession.shared.data(from: url)
+            let (data, _) = try await Self.send(URLRequest(url: url))
             let json = try JSONDecoder().decode(LightResponse.self, from: data)
 
             guard let lightStatus = json.lights.first else {
@@ -149,7 +174,7 @@ class ElgatoDevice: ObservableObject, Identifiable, Equatable, Hashable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: ["displayName": newName])
         logger.info("PUT \(url, privacy: .public) displayName")
-        let (_, response) = try await URLSession.shared.data(for: request)
+        let (_, response) = try await Self.send(request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200 ..< 300).contains(status) else {
             throw FetchError.invalidResponse
@@ -171,7 +196,7 @@ class ElgatoDevice: ObservableObject, Identifiable, Equatable, Hashable {
 
         do {
             logger.info("GET \(url, privacy: .public)")
-            let (data, _) = try await URLSession.shared.data(from: url)
+            let (data, _) = try await Self.send(URLRequest(url: url))
             let json = try JSONSerialization.jsonObject(with: data, options: []) as? [String: Any]
 
             guard let json else {
@@ -235,7 +260,7 @@ class ElgatoDevice: ObservableObject, Identifiable, Equatable, Hashable {
         request.httpBody = try JSONSerialization.data(withJSONObject: data)
 
         do {
-            let (responseData, _) = try await URLSession.shared.data(for: request)
+            let (responseData, _) = try await Self.send(request)
             let json = try JSONSerialization.jsonObject(with: responseData, options: []) as? [String: Any]
 
             guard let lights = json?["lights"] as? [[String: Any]],
@@ -300,7 +325,7 @@ class ElgatoDevice: ObservableObject, Identifiable, Equatable, Hashable {
         request.httpBody = try JSONSerialization.data(withJSONObject: data)
 
         do {
-            let (responseData, _) = try await URLSession.shared.data(for: request)
+            let (responseData, _) = try await Self.send(request)
             let json = try JSONSerialization.jsonObject(with: responseData, options: []) as? [String: Any]
 
             guard let lights = json?["lights"] as? [[String: Any]],
@@ -354,7 +379,7 @@ class ElgatoDevice: ObservableObject, Identifiable, Equatable, Hashable {
         request.httpMethod = "PUT"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: ["numberOfLights": 1, "lights": [light]])
-        _ = try await URLSession.shared.data(for: request)
+        _ = try await Self.send(request)
     }
 
     private func setLightState(on: Bool) async throws {
@@ -375,7 +400,7 @@ class ElgatoDevice: ObservableObject, Identifiable, Equatable, Hashable {
         request.httpBody = try JSONSerialization.data(withJSONObject: data)
 
         do {
-            let (responseData, _) = try await URLSession.shared.data(for: request)
+            let (responseData, _) = try await Self.send(request)
             let json = try JSONSerialization.jsonObject(with: responseData, options: []) as? [String: Any]
 
             guard let lights = json?["lights"] as? [[String: Any]],
